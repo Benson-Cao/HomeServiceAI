@@ -17,7 +17,11 @@ import { loadDotEnv, resolveDsn, connectPg } from '../scripts/pg-connect.mjs'
 import { loadMembersFromEnv } from '../scripts/load-members.mjs'
 import { createDaemon } from '../build/src/runtime/daemon.js'
 import { createIdentityGate } from '../build/src/runtime/identity.js'
+import { revocationList, withRevocations } from '../build/src/runtime/identity-ops.js'
+import { createOps } from '../build/src/runtime/ops.js'
 import { deepseekLlm, localGatewayLlm } from '../build/src/providers/openai-compatible.js'
+import { llmSemanticExtractor } from '../build/src/providers/semantic-extractor.js'
+import { llmSemanticSummarizer } from '../build/src/providers/semantic-summarizer.js'
 
 loadDotEnv()
 
@@ -40,9 +44,20 @@ if (secret) {
   memberDirectory = loaded.directory
   directoryInfo = { members: loaded.memberCount, source: loaded.source }
   identity = createIdentityGate({ secret, directory: memberDirectory })
+  // 阶段 7：撤销清单包一层，原 gate 行为完全委托；文件里只存 token 哈希。
+  const revocations = revocationList({ path: process.env.MH_REVOCATIONS_FILE || 'config/revocations.json' })
+  identity = withRevocations(identity, revocations)
+  globalThis.__mhRevocations = revocations
 } else {
   token = sharedToken || undefined
 }
+
+// 阶段 8：限流 / 成本预算 / 指标。配额由 env 给，不给则用极宽松默认值。
+const ops = createOps({
+  windowMs: Number(process.env.MH_RATE_WINDOW_MS || 60_000) || 60_000,
+  maxPerWindow: Number(process.env.MH_RATE_MAX || 120) || 120,
+  maxTokensPerWindow: Number(process.env.MH_TOKEN_BUDGET || 200_000) || 200_000,
+})
 
 // ── ② 真模型：只有显式配了端点/密钥才挂，否则确定性桩、不发网络 ──
 const key = process.env.DEEPSEEK_API_KEY || ''
@@ -66,11 +81,25 @@ if (useLocal || localEndpoint) {
   llmNote = `api ${llm.modelId}`
 }
 
+// ── 阶段 3 真语义：复用 ② 的同一个 llm 实例，不新增密钥、不新增端点 ──
+// 只有显式配了真模型才挂；MH_SEMANTIC=0 可临时关掉（例如省 token / 排障）。
+const semanticEnabled = Boolean(llm) && process.env.MH_SEMANTIC !== '0'
+let semantic
+if (semanticEnabled) {
+  const complete = async (prompt) => (await llm.completeAsync(prompt)).text
+  semantic = {
+    extractor: llmSemanticExtractor({ complete }),
+    summarizer: llmSemanticSummarizer({ complete }),
+  }
+}
+
 const client = await connectPg(resolveDsn())
 const daemon = await createDaemon({
   client, llm, host, port, token, identity,
   directory: memberDirectory,
   workerIntervalMs,
+  semantic,
+  ops,
 })
 
 console.log(JSON.stringify({
@@ -79,6 +108,9 @@ console.log(JSON.stringify({
   profile: daemon.profile.name,
   contract_version: daemon.stack.contractVersion,
   llm: llmNote,
+  semantic: semanticEnabled ? `on (${llm.modelId})` : 'off (sentence + truncate)',
+  ops: { rate_max: process.env.MH_RATE_MAX || 120, token_budget: process.env.MH_TOKEN_BUDGET || 200000 },
+  revocations: globalThis.__mhRevocations ? globalThis.__mhRevocations.size() : 0,
   worker_interval_ms: workerIntervalMs,
   auth: identity ? 'member-token (signed)' : (token ? 'shared-bearer' : 'none'),
   identity: directoryInfo,
@@ -101,3 +133,29 @@ async function shutdown(signal) {
 }
 process.on('SIGTERM', () => { void shutdown('SIGTERM') })
 process.on('SIGINT', () => { void shutdown('SIGINT') })
+
+// 阶段 7：SIGHUP 热加载成员目录与撤销清单，不重启进程。
+// gate 持有同一个 directory 对象引用，原地替换内容即生效。
+process.on('SIGHUP', () => {
+  try {
+    let reloaded = 0
+    const fresh = loadMembersFromEnv({ required: Boolean(secret) })
+    if (fresh?.directory && memberDirectory) {
+      const d = memberDirectory, f = fresh.directory
+      if (d.members instanceof Map && f.members instanceof Map) {
+        d.members.clear(); for (const [k, v] of f.members) d.members.set(k, v)
+        reloaded += f.members.size
+      }
+      if (d.banks instanceof Map && f.banks instanceof Map) {
+        d.banks.clear(); for (const [k, v] of f.banks) d.banks.set(k, v)
+      }
+      if (d.trustedDevices instanceof Set && f.trustedDevices instanceof Set) {
+        d.trustedDevices.clear(); for (const v of f.trustedDevices) d.trustedDevices.add(v)
+      }
+    }
+    const revoked = globalThis.__mhRevocations ? globalThis.__mhRevocations.load() : 0
+    console.log(JSON.stringify({ event: 'reload', ok: true, members: reloaded, revocations: revoked }))
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'reload', ok: false, error: String(err) }))
+  }
+})

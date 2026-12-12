@@ -60,9 +60,11 @@
 - `ADR-004`「切忌在 V0.5 铺开全部 Pipeline 组件」是**排期纪律，不是契约冻结**；V0.5 之后按 A 档推进，不需要为每批 provider 开 ADR。
 - 本节自身是文档级澄清、不改任何字段 → 按 PATCH 定义连版本都不用动，**不升 `CONTRACT_VERSION`**。用它自己检验分档规则，正好自洽。
 
-## V0.5 边界
+## V0.5 边界（历史）
 
-`Reflect` 与 Graph/Temporal/Cross-Encoder/心智模型预计算在本版本**只定义契约、不实现**，状态见 `seam-registry.json` 的 `v05_status`。详见 `docs/provider-swap-acceptance.md`。
+V0.5 曾对 `Reflect` / Graph / Temporal / Cross-Encoder / 心智模型预计算**只定义契约、不实现**（降级验收集）。V0.7 起 32 个 seam 已全部 `implemented`，状态一律以 `seam-registry.json` 的 `v05_status` 为准。详见 `docs/provider-swap-acceptance.md`。
+
+阶段 2（真 Embedding 维度 + SQL ANN）是一次典型 **A 档填充**：新增 provider / 装配外环 / 迁移脚本 / 13 项专项，全部落在 `src/providers/` `src/runtime/` `scripts/` `tests/` `docker/migrations/` `docs/`；`seams/`、`src/scenes/`、`src/kernel/`、`bindings.ts` DEFAULTS、A/B profile、registry、`CONTRACT_VERSION`、架构图、ADR 均未改动。详见 `docs/PHASE2.md`。
 
 ## 技术债 TD-001（2026-11-17 登记 → 2026-11-18 **已消除**）
 

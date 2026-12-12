@@ -37,16 +37,21 @@ function signature(value: unknown): string {
   return JSON.stringify(value)
 }
 
-export async function createL0Stack(client: PgLikeClient): Promise<L0Stack> {
-  await ensureSchema(client)
+export async function createL0Stack(
+  client: PgLikeClient,
+  options: { dim?: number; quantizationVersion?: string } = {},
+): Promise<L0Stack> {
+  // 维度与量化版本都可由部署注入；不传时与 v1.2.0 默认装配逐字一致（116 项验收不动）。
+  const dim = options.dim ?? EMBEDDING_DIM
+  await ensureSchema(client, dim)
 
   // 量化版本与装配层默认 embedder 同源，不硬编码。
   const embFactory = bindings().find((b) => b.seam === 'embedder')?.factory
   const emb = embFactory?.() as EmbedderProvider | undefined
-  const quantizationVersion = emb?.quantizationVersion ?? 'q1'
+  const quantizationVersion = options.quantizationVersion ?? emb?.quantizationVersion ?? 'q1'
 
   const storage = pgVectorStorage({ client })
-  const vector = pgVectorIndex({ client, quantizationVersion })
+  const vector = pgVectorIndex({ client, quantizationVersion, dim })
   await storage.hydrate()
   await vector.hydrate()
 
@@ -68,7 +73,7 @@ export async function createL0Stack(client: PgLikeClient): Promise<L0Stack> {
       if (baselineEmbeddings.get(id) === sig) continue
       ops.push({
         sql: UPSERT_EMBEDDING_SQL,
-        params: embeddingParams(id, v.length === EMBEDDING_DIM ? v : null, v.length, quantizationVersion),
+        params: embeddingParams(id, v.length === dim ? v : null, v.length, quantizationVersion, dim),
         label: `embedding:${id}`,
       })
     }

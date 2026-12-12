@@ -174,17 +174,19 @@ npm run db:restore -- backups/mh-xxx.sql.gz
 
 ## 10. 远端同步（延迟推送 / 手边无电脑时先看这里）
 
-### 当前状态（以远端页面为准，别用旧回执）
+### 状态（本手册是「手边无电脑」时的历史路径，已于 2026-11-19 走完）
 
-| 项 | 状态 |
+v1.2.0 已发布：`main` 对齐 tag `v1.2.0`、Release 附 zip、branch protection 生效、CI `ubuntu-latest + windows-latest` 双绿。下面保留为**后续 A 档提交**的通用推送手册。
+
+| 项 | 用法 |
 |---|---|
-| 远端 `Benson-Cao/HomeServiceAI` / `main` | 导入版 `4ca682f` · 1 Commit · Actions failure · README 仍是 49 项 / 「未 push」 |
-| 本地 | 独立提交链，工作区 clean；`git log --oneline -1` 看当前 HEAD，`npm run verify` 应全绿 |
-| 交付物 | `memory-harness-contracts.zip`，已排除 `.git` / `node_modules` / `.env`；`build/` 由 npm 钩子生成 |
+| 远端 | 以 `git ls-remote https://github.com/Benson-Cao/HomeServiceAI.git refs/heads/main` 为准，别用旧回执或网页缓存 |
+| 本地 | `git log --oneline -1` 看 HEAD；`npm run verify` 应全绿（项数以实际输出为准） |
+| 交付物 | zip 排除 `.git` / `node_modules` / `.env`；`build/` 由 npm 钩子生成 |
 
 > 刻意**不在文档里硬编码 HEAD SHA / commit 数 / zip 体积 / 测试项数** —— 这些每做一刀都会变，写死就是下一次漂移的来源。用命令查实时值。
 
-**两条历史无关，所有切片均未推送。** 之前一次远端写入的回执未能与页面核对一致，一律以 `git ls-remote` 或页面 SHA 为准。当前执行环境无法完成远端写入，且旧凭据已作废、不复用 —— 这一步留给有电脑时做，不阻塞本地使用：`npm run verify`、三个 `smoke --mock`、`docker compose config -q` 都不需要 GitHub。
+后续每刀 A 档提交仍用 `push:deferred`：以远端当前 HEAD 为父叠一个替换提交，**不 force、不覆盖历史**；凭据走本机 git credential manager，脚本不读任何 token。真跑前先 `npm run verify` 与 `--dry-run` 预演。阶段 2 的真跑还要先按 `docs/PHASE2.md` 做备份与维度迁移。
 
 ### 有电脑时：一键推送（推荐）
 
@@ -227,7 +229,9 @@ git log --oneline -3
 
 SHA 应变成新提交；刷新仓库页应看到 History ≥ 2、README 含 CI badge 与各切片收口表、`docs/IDENTITY.md` / `config/members.example.json` 存在、`build/` 不再被跟踪、Actions 由 `ubuntu + windows` matrix 重跑。
 
-然后按 **[`docs/RELEASE.md`](RELEASE.md)** 做 ⑤ 收尾：CI badge 核对 → 等双平台绿 → branch protection（禁 force / 禁删除 / 双状态检查）→ `v1.2.0` tag + Release（附 zip）→ About / topics → 确认 GitHub Secrets 为空 → Revoke 旧 PAT。
+⑤ 收尾（见 **[`docs/RELEASE.md`](RELEASE.md)**）在 v1.2.0 发版时**已经完成**：CI badge、双平台绿、branch protection、`v1.2.0` tag + Release（附 zip）、About / topics、Secrets 为空、旧 PAT 撤销。
+
+⚠️ 后续 A 档提交**只需叠代码**：等双平台重跑绿即可，**不要重打 `v1.2.0`、不要 force、不要重传 Release 附件**（它已定格在 `5f18012`）。确需新版号时另起 `v1.2.1`。阶段 2 的真验顺序见 `docs/PHASE2.md`：`db:backup → migrate:embedding → smoke:embedding`。
 
 ### 若改由 AI 代推（可选，不催）
 

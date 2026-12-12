@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Harness · 家庭记忆</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--line:#2a2f3a;--fg:#e8eaf0;--mut:#9aa3b2;--acc:#6ea8fe;--ok:#4ade80;--bad:#f87171}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+header{padding:16px 20px;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header h1{font-size:17px;margin:0;flex:1}header .dot{width:8px;height:8px;border-radius:50%;background:var(--mut)}
+header .dot.ok{background:var(--ok)}header .dot.bad{background:var(--bad)}
+main{max-width:760px;margin:0 auto;padding:16px}
+nav{display:flex;gap:8px;margin-bottom:14px}nav button{flex:1;padding:9px;border:1px solid var(--line);background:var(--card);color:var(--mut);border-radius:8px;cursor:pointer}
+nav button.on{color:var(--fg);border-color:var(--acc);background:#1d2534}
+section{display:none;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+section.on{display:block}
+label{display:block;font-size:12px;color:var(--mut);margin:10px 0 4px}
+input,textarea,select{width:100%;padding:9px 10px;background:#10131a;border:1px solid var(--line);color:var(--fg);border-radius:8px;font:inherit}
+textarea{min-height:96px;resize:vertical}
+button.go{margin-top:14px;width:100%;padding:11px;border:0;border-radius:8px;background:var(--acc);color:#08121f;font-weight:600;cursor:pointer}
+pre{white-space:pre-wrap;word-break:break-word;background:#10131a;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:420px;overflow:auto;font-size:12.5px;margin:12px 0 0}
+.cfg{display:grid;grid-template-columns:1fr 1fr;gap:8px}.cfg>div{min-width:0}
+.hint{color:var(--mut);font-size:12px;margin-top:10px}
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot"></span>
+  <h1>Memory Harness · 家庭记忆</h1>
+  <span id="status" class="hint">未连接</span>
+</header>
+<main>
+  <div class="cfg">
+    <div><label>服务地址</label><input id="base" value="http://127.0.0.1:8080"></div>
+    <div><label>成员 Token（可留空）</label><input id="token" type="password" placeholder="Bearer token"></div>
+  </div>
+
+  <nav>
+    <button data-tab="retain" class="on">写入</button>
+    <button data-tab="recall">召回</button>
+    <button data-tab="ops">审计 / 状态</button>
+  </nav>
+
+  <section id="tab-retain" class="on">
+    <label>隔离域 bank_id</label><input id="bank" value="home">
+    <label>内容</label><textarea id="content" placeholder="客厅灯晚上七点自动开"></textarea>
+    <button class="go" data-act="retain">写入记忆（202 Accepted）</button>
+    <pre id="out-retain">等待操作…</pre>
+    <p class="hint">返回 202 表示已入队，worker 让它变为 visible 后才可召回。</p>
+  </section>
+
+  <section id="tab-recall">
+    <label>隔离域 bank_id</label><input id="rbank" value="home">
+    <label>查询</label><input id="query" placeholder="客厅灯">
+    <button class="go" data-act="recall">召回</button>
+    <button class="go" data-act="reflect" style="background:#243044;color:var(--fg);margin-top:8px">综合（reflect）</button>
+    <pre id="out-recall">等待操作…</pre>
+  </section>
+
+  <section id="tab-ops">
+    <button class="go" data-act="stats">服务状态 /stats</button>
+    <button class="go" data-act="metrics" style="background:#243044;color:var(--fg);margin-top:8px">运维指标 /metrics</button>
+    <button class="go" data-act="precompute" style="background:#243044;color:var(--fg);margin-top:8px">预计算 /precompute</button>
+    <pre id="out-ops">等待操作…</pre>
+    <p class="hint">审计明细请用 CLI：npm run audit:recent -- --limit=20；本页只读服务状态，不暴露记忆正文。</p>
+  </section>
+</main>
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var save=function(k,v){try{localStorage.setItem(k,v)}catch(e){}};
+  var load=function(k,d){try{return localStorage.getItem(k)||d}catch(e){return d}};
+  $('base').value=load('mh_base',$('base').value);
+  $('token').value=load('mh_token','');
+  ['base','token'].forEach(function(k){$(k).addEventListener('change',function(){save('mh_'+k,$(k).value);ping()})});
+
+  function headers(){var h={'content-type':'application/json'};var t=$('token').value.trim();if(t)h.Authorization='Bearer '+t;return h}
+  function base(){return $('base').value.trim().replace(/\/$/,'')}
+  function show(id,obj){$(id).textContent=typeof obj==='string'?obj:JSON.stringify(obj,null,2)}
+
+  // 本页是薄消费方：只允许这几个 REST 路径，禁止任何底盘内部模块引用。
+  var ALLOWED={retain:'/retain',recall:'/recall',reflect:'/reflect',stats:'/stats',metrics:'/metrics',precompute:'/precompute'};
+  async function call(op,body){
+    var path=ALLOWED[op];
+    if(!path)throw new Error('unsupported-operation');
+    var init={method:(op==='stats'||op==='metrics')?'GET':'POST',headers:headers()};
+    if(body!==undefined)init.body=JSON.stringify(body);
+    var r=await fetch(base()+path,init);
+    var txt=await r.text();
+    var data;try{data=JSON.parse(txt)}catch(e){data=txt}
+    return {status:r.status,contract:r.headers.get('x-contract-version'),data:data};
+  }
+  async function ping(){
+    try{
+      var r=await fetch(base()+'/health',{headers:headers()});
+      var d=await r.json();
+      var ok=r.ok&&d.ok===true;
+      $('dot').className='dot '+(ok?'ok':'bad');
+      $('status').textContent=ok?('已连接 · 契约 '+d.contract_version+' · '+d.records+' 条'):'连接失败';
+    }catch(e){$('dot').className='dot bad';$('status').textContent='连接失败：'+e.message}
+  }
+  document.querySelectorAll('nav button').forEach(function(b){
+    b.addEventListener('click',function(){
+      document.querySelectorAll('nav button').forEach(function(x){x.classList.remove('on')});
+      document.querySelectorAll('section').forEach(function(x){x.classList.remove('on')});
+      b.classList.add('on');$('tab-'+b.dataset.tab).classList.add('on');
+    })
+  });
+  document.querySelectorAll('button.go').forEach(function(b){
+    b.addEventListener('click',async function(){
+      var op=b.dataset.act,out='out-'+(op==='retain'?'retain':(op==='recall'||op==='reflect')?'recall':'ops');
+      show(out,'请求中…');
+      try{
+        var body=op==='retain'?{principal:'parent',bank_id:$('bank').value,content:$('content').value}
+          :op==='recall'?{principal:'parent',bank_id:$('rbank').value,query:$('query').value,token_budget:1024}
+          :op==='reflect'?{principal:'parent',bank_id:$('rbank').value,question:$('query').value}
+          :op==='precompute'?{}:undefined;
+        show(out,await call(op,body));
+      }catch(e){show(out,'ERROR: '+e.message)}
+    })
+  });
+  ping();
+})();
+</script>
+</body>
+</html>
