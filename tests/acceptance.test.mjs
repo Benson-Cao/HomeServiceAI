@@ -215,7 +215,16 @@ test('ⓙ 必验① 换 provider 零改动：场景插件源码不含任何实�
   const src = readFileSync(new URL('../src/scenes/memory-scene.ts', import.meta.url), 'utf8')
   const names = ['inMemoryStorage', 'fileJsonStorage', 'apiLlm', 'localLlm', 'cosineRetriever',
     'keywordRetriever', 'hashEmbedder', 'boundedQueue', 'simpleRrf', 'simplePolicy',
-    'Hindsight', 'pgvector', 'Ollama', 'health', 'kid']
+    'Hindsight', 'pgvector', 'Ollama', 'health', 'kid',
+    'realEmbedder', 'pgAnnRetriever', 'annProfile', 'recallWithAnn', 'ANN_SEARCH_SQL',
+    'llmSemanticExtractor', 'parseFactList', 'llmSemanticSummarizer', 'cleanSummary',
+    'semanticProfile', 'retainWithSemanticFacts', 'precomputeWithModel',
+    'createSemanticPrecompute', 'profile-semantic', 'llm-semantic', 'llm-summarizer',
+    'directorySource', 'contentFingerprint', 'safePath', 'createWebServer',
+    'createMcpServer', 'PROTOCOL_VERSION', 'memory_retain',
+    'revocationList', 'withRevocations', 'reloadableDirectory', 'deviceAllowed',
+    'createRateLimiter', 'createCostBudget', 'createMetrics', 'createOps',
+    'MH_RATE_MAX', 'MH_TOKEN_BUDGET', 'toPrometheus']
   assert.deepEqual(names.filter((n) => src.includes(n)), [])
   assert.deepEqual(profileA.providers.map((p) => p.seam).sort(), profileB.providers.map((p) => p.seam).sort())
 })

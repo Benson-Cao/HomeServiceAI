@@ -6,7 +6,7 @@ import { bindings } from '../profiles/bindings.js'
 import type { Profile } from '../profiles/types.js'
 import type {
   MemoryService, AgentAdapterProvider, TransportProvider, UiProvider, LlmProvider,
-  AuditProvider, PolicyProvider, RetainInput, RecallInput, ReflectInput,
+  AuditProvider, PolicyProvider, ExtractorProvider, RetainInput, RecallInput, ReflectInput,
 } from '../pipeline/types.js'
 import { createL0Stack, type L0Stack } from './l0-stack.js'
 import { assemble, type Assembled } from './assemble.js'
@@ -16,6 +16,10 @@ import type { PreparedLlmProvider } from '../providers/openai-compatible.js'
 import type { PgLikeClient } from '../providers/pgvector.js'
 import { pgAudit, type PgAuditProvider } from '../providers/pg-audit.js'
 import { directoryPolicy, type Identity, type IdentityGate, type MemberDirectory } from './identity.js'
+import { createOps, type OpsHandle } from './ops.js'
+import { createSemanticPrecompute } from './phase3-gateway.js'
+import type { PreparedExtractorProvider } from '../providers/semantic-extractor.js'
+import type { SemanticSummarizer } from '../providers/semantic-summarizer.js'
 
 /**
  * ③ 常驻服务 + ④ 身份与审计持久化。
@@ -40,6 +44,8 @@ export interface DaemonProfileOptions {
   vector?: unknown
   audit?: AuditProvider
   policy?: PolicyProvider
+  /** 阶段 3：显式装配才挂真语义抽取；默认仍是分句。 */
+  extractor?: ExtractorProvider
 }
 
 export function daemonProfile(options: DaemonProfileOptions = {}): Profile {
@@ -49,6 +55,10 @@ export function daemonProfile(options: DaemonProfileOptions = {}): Profile {
   if (options.llm) overrides['llm'] = () => options.llm
   if (options.audit) overrides['audit'] = () => options.audit
   if (options.policy) overrides['isolation-policy'] = () => options.policy
+  if (options.extractor) {
+    const extractor = options.extractor
+    overrides['extractor'] = () => extractor
+  }
   return { name: 'profile-daemon', providers: bindings(overrides) }
 }
 
@@ -74,6 +84,19 @@ export interface DaemonOptions {
   ui?: UiProvider
   /** 可注入自定义 audit provider（默认 pgAudit）。 */
   audit?: AuditProvider
+  /**
+   * 阶段 3 可选真语义组件：不传时 `/retain` 用分句抽取、`/precompute` 用截断归纳，
+   * 行为与 ④ 完全一致。传了才在这两个端点启用真模型外环。
+   */
+  semantic?: {
+    extractor: PreparedExtractorProvider
+    summarizer: SemanticSummarizer
+  }
+  /**
+   * 阶段 8 运维句柄：不传时内部建一个极宽松的默认（限流上限极高），
+   * 因此 ④ 的 19 项身份/常驻测试行为完全不变，`/metrics` 仍可读。
+   */
+  ops?: OpsHandle
   now?: () => string
 }
 
@@ -140,11 +163,29 @@ export async function createDaemon(options: DaemonOptions): Promise<DaemonHandle
 
   if (gate && token) throw new Error('createDaemon: identity 与 token 互斥，只能配一个')
 
+  // strict 下嵌套闭包会丢失可选变量收窄，统一用非空别名。
+  const semanticRef = options.semantic ?? null
+  const opsRef = options.ops ?? createOps({ maxPerWindow: 1_000_000, maxTokensPerWindow: 50_000_000 })
+  let lastChargedTokens = 0
+  /** 真模型调用后把 token 增量计入预算；默认预算极宽松，不改变原有行为。 */
+  const chargeLlm = (): void => {
+    const stats = (llm as { stats?: { totalTokens?: number } } | undefined)?.stats
+    const total = typeof stats?.totalTokens === 'number' ? stats.totalTokens : lastChargedTokens
+    if (total > lastChargedTokens) opsRef.budget.charge(total - lastChargedTokens)
+    lastChargedTokens = total
+  }
+
   const stack = await createL0Stack(client)
   const audit: AuditProvider = options.audit ?? pgAudit({ client, now })
   const policy = directory ? directoryPolicy(directory, { now }) : undefined
-  const profile = daemonProfile({ llm, storage: stack.storage, vector: stack.vector, audit, policy })
+  const profile = daemonProfile({
+    llm, storage: stack.storage, vector: stack.vector, audit, policy,
+    extractor: semanticRef?.extractor,
+  })
   const app = assemble(profile)
+  const semanticPrecompute = semanticRef
+    ? createSemanticPrecompute(semanticRef.summarizer, stack.storage)
+    : null
   const service = app.service
   if (!service) throw new Error('场景插件未就绪')
 
@@ -234,6 +275,12 @@ export async function createDaemon(options: DaemonOptions): Promise<DaemonHandle
           scene: typeof body.scene === 'string' ? body.scene : null,
           raw_pointer: typeof body.raw_pointer === 'string' ? body.raw_pointer : null,
         }
+        // 阶段 3：显式装配才预取真事实；prepare 失败不抛，extract() 会降级回分句。
+        // 阶段 8：预算超限时停止发网络，走分句降级（不报错、不静默烧钱）。
+        if (semanticRef && !opsRef.budget.exceeded()) {
+          await semanticRef.extractor.prepare(content)
+          chargeLlm()
+        }
         const r = serviceRef.retain(input)
         if (!r.accepted) {
           auditRef.record('retain.denied', { request_id: requestId, principal, bank_id: bank, operation: 'retain' })
@@ -267,8 +314,11 @@ export async function createDaemon(options: DaemonOptions): Promise<DaemonHandle
           valid_at: typeof body.valid_at === 'string' ? body.valid_at : null,
         }
         const prepared = llm as PreparedLlmProvider | undefined
-        if (prepared && typeof prepared.prepare === 'function' && typeof prepared.stats === 'object') {
-          return { status: 200, body: await reflectWithModel(app, prepared, input) }
+        if (prepared && typeof prepared.prepare === 'function' && typeof prepared.stats === 'object'
+          && !opsRef.budget.exceeded()) {
+          const result = await reflectWithModel(app, prepared, input)
+          chargeLlm()
+          return { status: 200, body: result }
         }
         return { status: 200, body: serviceRef.reflect(input) }
       }
@@ -291,6 +341,9 @@ export async function createDaemon(options: DaemonOptions): Promise<DaemonHandle
         return { status: 200, body: { archived: id, reason } }
       }
       case '/precompute': {
+        if (semanticPrecompute) {
+          return { status: 200, body: await semanticPrecompute.run(app) }
+        }
         return { status: 200, body: { precomputed: serviceRef.precompute() } }
       }
       default:
@@ -301,13 +354,18 @@ export async function createDaemon(options: DaemonOptions): Promise<DaemonHandle
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const requestId = `req_${(++requestCounter).toString(36)}_${now().replace(/\D/g, '').slice(-8)}`
     void (async () => {
+      const startedAt = Date.now()
       let path = '/'
       try { path = new URL(req.url ?? '/', 'http://localhost').pathname.replace(/\/+$/, '') || '/' } catch { /* 保持 / */ }
       const method = (req.method ?? 'GET').toUpperCase()
 
       // 每个请求一个审计上下文；响应状态在 respond() 里补记。
       let who: Identity | null = null
-      const respond = (status: number, payload: unknown): void => {
+      const respond = (status: number, payload: unknown, extraHeaders?: Record<string, string>): void => {
+        opsRef.metrics.observe({ path, status, durationMs: Date.now() - startedAt })
+        if (extraHeaders) {
+          for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v)
+        }
         if (path !== '/health') {
           auditRef.record('http.response', {
             request_id: requestId, path, method, status,
@@ -339,7 +397,17 @@ export async function createDaemon(options: DaemonOptions): Promise<DaemonHandle
         }
       }
 
-      const getRoutes = new Set(['/health', '/stats', '/tree', '/'])
+      // 阶段 8 限流：按 principal|path 分桶。默认配额极宽松，显式注入 ops 才真正生效。
+      const rlKey = `${who?.principal ?? (token ? 'shared' : 'anon')}|${path}`
+      const rl = opsRef.limiter.check(rlKey)
+      if (!rl.allowed) {
+        auditRef.record('http.rate_limited', { request_id: requestId, path, method })
+        respond(429, { error: 'rate-limited', retry_after_ms: rl.retryAfterMs },
+          { 'Retry-After': String(Math.ceil(rl.retryAfterMs / 1000)) })
+        return
+      }
+
+      const getRoutes = new Set(['/health', '/stats', '/tree', '/', '/metrics'])
       const postRoutes = new Set(['/retain', '/recall', '/reflect', '/sync', '/archive', '/precompute'])
       if (getRoutes.has(path) && method !== 'GET') { respond(405, { error: 'method-not-allowed' }); return }
       if (postRoutes.has(path) && method !== 'POST') { respond(405, { error: 'method-not-allowed' }); return }
@@ -353,6 +421,12 @@ export async function createDaemon(options: DaemonOptions): Promise<DaemonHandle
             pending_writes: stack.pendingWrites(),
             worker: worker.stats, uptime_since: worker.stats.startedAt,
             identity: gate ? 'member-token' : (token ? 'shared-bearer' : 'none'),
+            ops: {
+              rate_limited: opsRef.limiter.stats.blocked,
+              llm_tokens: opsRef.budget.stats.totalTokens,
+              budget_exceeded: opsRef.budget.exceeded(),
+              p95_ms: opsRef.metrics.snapshot().latency.p95,
+            },
           })
           return
         }
@@ -374,6 +448,22 @@ export async function createDaemon(options: DaemonOptions): Promise<DaemonHandle
         }
         if (path === '/tree') {
           respond(200, { profile: profile.name, tree: app.kernel.dumpTree() })
+          return
+        }
+        if (path === '/metrics') {
+          const accept = String(req.headers.accept ?? '')
+          if (accept.includes('text/plain')) {
+            res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'x-request-id': requestId })
+            res.end(opsRef.metrics.toPrometheus())
+            auditRef.record('http.response', { request_id: requestId, path, method: 'GET', status: 200 })
+            return
+          }
+          respond(200, {
+            profile: profile.name, contract_version: CONTRACT_VERSION,
+            metrics: opsRef.metrics.snapshot(),
+            limiter: { ...opsRef.limiter.stats },
+            budget: { ...opsRef.budget.stats, exceeded: opsRef.budget.exceeded(), remaining: opsRef.budget.remaining() },
+          })
           return
         }
         if (path === '/') {

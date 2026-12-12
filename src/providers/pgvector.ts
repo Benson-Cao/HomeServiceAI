@@ -11,11 +11,14 @@ import { CONTRACT_VERSION } from '../../seams/contract-version.js'
  *   - 同一时刻只允许一个写进程，避免多进程镜像分叉（见 docs/DEPLOY.md）。
  */
 
-/** L0 固定向量维度。换 embedding 模型需要 DDL migration，属运维动作，不是契约变更。 */
+/** L0 默认向量维度。换 embedding 模型需要 DDL migration，属运维动作，不是契约变更。 */
 export const EMBEDDING_DIM = 16
 
-/** 唯一 DDL 源；docker/initdb/01-schema.sql 与本常量由测试断言字面一致。 */
-export const SCHEMA_SQL = `CREATE EXTENSION IF NOT EXISTS vector;
+/** 迁移目标维度（运维默认值，可由 MH_EMBEDDING_DIM 覆盖）——刻意不写进 seams/，保持 A 档。 */
+export const MIGRATION_TARGET_DIM = 1536
+
+/** 唯一 DDL 源；docker/initdb/01-schema.sql 与本常量由测试断言字面一致（默认维度下）。 */
+const SCHEMA_TEMPLATE = `CREATE EXTENSION IF NOT EXISTS vector;
 
 CREATE TABLE IF NOT EXISTS memory_records (
   event_id            TEXT PRIMARY KEY,
@@ -49,7 +52,7 @@ CREATE INDEX IF NOT EXISTS idx_memory_records_recorded_at
 CREATE TABLE IF NOT EXISTS memory_embeddings (
   event_id             TEXT PRIMARY KEY
                        REFERENCES memory_records(event_id) ON DELETE CASCADE,
-  embedding            vector(16),
+  embedding            vector(__DIM__),
   dim                  INTEGER NOT NULL,
   quantization_version TEXT NOT NULL,
   contract_version     TEXT NOT NULL,
@@ -74,6 +77,56 @@ CREATE INDEX IF NOT EXISTS idx_memory_audit_at
 CREATE INDEX IF NOT EXISTS idx_memory_audit_principal_bank
   ON memory_audit_log (principal, bank_id, at DESC);
 `
+
+/**
+ * 按目标维度生成 DDL。dim = EMBEDDING_DIM 时与 docker/initdb/01-schema.sql 逐字一致。
+ * 维度校验挡住拼接注入：只接受 1..16000 的整数（pgvector 上限内）。
+ */
+export function embeddingSchemaSql(dim: number): string {
+  if (!Number.isInteger(dim) || dim < 1 || dim > 16000) {
+    throw new Error(`非法 embedding 维度：${dim}`)
+  }
+  return SCHEMA_TEMPLATE.replace('__DIM__', String(dim))
+}
+
+/** 默认装配的 DDL；保持原有导出名与逐字内容，116 项验收不动。 */
+export const SCHEMA_SQL = embeddingSchemaSql(EMBEDDING_DIM)
+
+/**
+ * SQL ANN 检索（pgvector 余弦距离）。
+ *
+ * WHERE 同时按 dim / quantization_version / contract_version 过滤 —— 换 embedding 模型后
+ * 旧向量在 SQL 层就被排除，不进入召回；叠加场景插件 provenance 的二次拒检，形成双保险。
+ * 全部参数化，无字符串拼接。
+ */
+export const ANN_SEARCH_SQL = `SELECT e.event_id, 1 - (e.embedding <=> $1::vector) AS score
+FROM memory_embeddings e
+JOIN memory_records r ON r.event_id = e.event_id
+WHERE e.embedding IS NOT NULL
+  AND e.dim = $2
+  AND e.quantization_version = $3
+  AND e.contract_version = $4
+  AND r.bank_id = $5
+  AND r.state = 'visible'
+ORDER BY e.embedding <=> $1::vector
+LIMIT $6`
+
+/**
+ * 幂等维度迁移。核心纪律：**不物理删除旧记忆** —— 只把维度不符的 embedding 置 NULL，
+ * 行、dim、quantization_version 全部保留，供 recall 拒检与 quarantined() 观测。
+ * docker/migrations/002-embedding-dim.sql 是本函数在 MIGRATION_TARGET_DIM 下的逐字快照。
+ */
+export function migrationSql(targetDim: number): string {
+  if (!Number.isInteger(targetDim) || targetDim < 1 || targetDim > 16000) {
+    throw new Error(`非法目标维度：${targetDim}`)
+  }
+  return `-- 幂等维度迁移：旧维度向量置 NULL（不删除行，保留 dim / quantization_version 供拒检与观测）
+UPDATE memory_embeddings SET embedding = NULL WHERE dim IS DISTINCT FROM ${targetDim};
+ALTER TABLE memory_embeddings ALTER COLUMN embedding TYPE vector(${targetDim});
+CREATE INDEX IF NOT EXISTS idx_memory_embeddings_ann
+  ON memory_embeddings USING hnsw (embedding vector_cosine_ops);
+`
+}
 
 export const UPSERT_RECORD_SQL = `INSERT INTO memory_records (
   event_id, principal, bank_id, occurred_at, recorded_at, valid_from, valid_to,
@@ -130,9 +183,9 @@ export interface WriteOp {
   label: string
 }
 
-export async function ensureSchema(client: PgLikeClient): Promise<void> {
+export async function ensureSchema(client: PgLikeClient, dim: number = EMBEDDING_DIM): Promise<void> {
   // 无参数 → pg 走 simple query protocol，允许多语句；DDL 全部 IF NOT EXISTS，幂等。
-  await client.query(SCHEMA_SQL)
+  await client.query(embeddingSchemaSql(dim))
 }
 
 function iso(v: unknown): string | null {
@@ -192,9 +245,10 @@ export function embeddingParams(
   vec: number[] | null,
   dim: number,
   quantizationVersion: string,
+  expectedDim: number = EMBEDDING_DIM,
 ): unknown[] {
   // pgvector 接受 '[1,2,3]' 字符串字面量；维度不匹配时写 NULL 并保留元数据（可观测隔离）。
-  const literal = vec && vec.length === EMBEDDING_DIM ? `[${vec.join(',')}]` : null
+  const literal = vec && vec.length === expectedDim ? `[${vec.join(',')}]` : null
   return [eventId, literal, dim, quantizationVersion, CONTRACT_VERSION]
 }
 
@@ -251,8 +305,10 @@ export interface PgVectorIndexHandle extends VectorProvider {
 export function pgVectorIndex(options: {
   client: PgLikeClient
   quantizationVersion: string
+  dim?: number
 }): PgVectorIndexHandle {
   const { client, quantizationVersion } = options
+  const expectedDim = options.dim ?? EMBEDDING_DIM
   const map = new Map<string, number[]>()
   const rejected: string[] = []
   return {
@@ -260,8 +316,8 @@ export function pgVectorIndex(options: {
     quantizationVersion,
     upsert(id, v) {
       map.set(id, v)
-      if (v.length !== EMBEDDING_DIM && !rejected.includes(id)) rejected.push(id)
-      if (v.length === EMBEDDING_DIM && rejected.includes(id)) {
+      if (v.length !== expectedDim && !rejected.includes(id)) rejected.push(id)
+      if (v.length === expectedDim && rejected.includes(id)) {
         rejected.splice(rejected.indexOf(id), 1)
       }
     },
@@ -278,7 +334,7 @@ export function pgVectorIndex(options: {
         const dim = Number(row.dim)
         if (!text || text === '') { rejected.push(id); continue }
         const v = text.replace(/^\[|\]$/g, '').split(',').map(Number).filter(Number.isFinite)
-        if (v.length === EMBEDDING_DIM) map.set(id, v)
+        if (v.length === expectedDim) map.set(id, v)
         else { map.set(id, new Array(dim).fill(0)); rejected.push(id) }
       }
       return map.size

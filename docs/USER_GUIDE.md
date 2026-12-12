@@ -122,11 +122,13 @@ curl http://127.0.0.1:8080/health
 
 ```bash
 npm install
-npm run verify                       # 116 项全绿
+npm run verify                       # 174 项全绿
 npm run smoke:daemon -- --mock        # 无身份，全链路
 npm run smoke:daemon -- --identity    # 有身份 + 目录 ABAC + 审计落库
 npm run smoke:stack -- --mock         # PG 往返
 npm run smoke:llm -- --mock           # 真模型桥接（fake fetch）
+npm run smoke:embedding -- --mock     # 阶段 2：真维度向量 + SQL ANN 离线闭环
+npm run migrate:embedding -- --mock   # 维度迁移预演（真跑强制校验备份）
 ```
 
 ---
@@ -454,13 +456,15 @@ docker compose down              # 停全部；卷还在
 | 项 | 当前 |
 |---|---|
 | 记忆抽取 | 按句号分句（确定性），不是 LLM 抽事实 |
-| 向量 | 16 维哈希（确定性），不是语义 embedding |
-| 检索 | 四路在内存做，`memory_embeddings` 已落库但未用 SQL ANN |
+| 向量 | **默认**仍是 16 维哈希；阶段 2 起可换真 N 维 provider（`realEmbedder` + HTTP/本地 encoder），见 `docs/PHASE2.md` |
+| 检索 | **默认**四路在内存做；阶段 2 起 `retriever.semantic` 可换 pgvector SQL ANN（HNSW），离线已验，真 PG 迁移需本机执行 |
 | Reflect | 挂了真模型才是真综合，否则确定性桩 |
 | 身份 | 本地 HMAC token + 目录，不是 OAuth/OIDC |
 | 界面 | 无，`GET /` 只是端点索引 |
 
-**这些都不影响架构正确性**：契约、状态机、证据链、冲突与静默降质拦截、ABAC 执行点、插件可换性全都是真的，且 116 项机器验收覆盖。换成真实现时，`src/scenes/` 一行都不用改。
+**这些都不影响架构正确性**：契约、状态机、证据链、冲突与静默降质拦截、ABAC 执行点、插件可换性全都是真的，且 **174 项**机器验收覆盖。换成真实现时，`src/scenes/` 一行都不用改。
+
+> 阶段 2 的「真」分两层：`realEmbedder` / `pgAnnRetriever` 的形状、参数化 SQL、隔离逻辑、失败降级全部离线可验；真 embedding 端点调用与真实 PG 迁移因沙盒无端点 / 无 Docker daemon，留给你本机 `npm run smoke:embedding` 与 `npm run migrate:embedding`。`localProjectionEncoder` 明确只是形状替身，不宣称语义。
 
 ---
 
@@ -472,10 +476,12 @@ docker compose down              # 停全部；卷还在
 | `docs/IDENTITY.md` | ④ 身份/目录/审计的设计与 A 档自查 |
 | `docs/DEPLOY.md` | L0 部署、备份恢复、延迟推送手册 §10 |
 | `docs/LLM.md` | 真模型接入、官方参数、双通道 |
+| `docs/PHASE2.md` | 真 Embedding 维度 + SQL ANN + 迁移 / 备份 / 隔离语义 |
+| `docs/provider-swap-acceptance.md` | 换 provider 零改动的验收口径 |
 | `CONTRACTS.md` | A/B/C 变更分档与判据 |
-| `docs/ADR.md` | 6 条架构决策（含 ADR-006 语言选型） |
+| `docs/ADR.md` | **5 条**架构决策（ADR-001/002/003/004/006，含 ADR-006 语言选型；无 005） |
 | `docs/RELEASE.md` | 推完代码后打 tag / Release / branch protection |
 | `CHANGELOG.md` | 各切片 release notes |
 | `CONTRIBUTING.md` | 怎么加 provider、怎么改契约、禁止写入内核清单 |
 
-> 远端同步：线上仍是导入版 `4ca682f`，所有本地切片按 `docs/DEPLOY.md` §10 延迟推送，不 force、不覆盖历史。
+> 发布状态：tag `v1.2.0` 已发布（Release 附 zip、双平台 CI 双绿、branch protection 生效）。`docs/DEPLOY.md §10` 保留为延迟推送手册，供后续 A 档提交使用；推送一律以远端为父叠提交，不 force、不覆盖历史。

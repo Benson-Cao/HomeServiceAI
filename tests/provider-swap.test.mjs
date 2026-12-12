@@ -35,6 +35,22 @@ test('Ⓐ 静态证明：场景插件源码不含任何 provider 名 / 场景名
     'createIdentityGate', 'directoryPolicy', 'issueToken', 'verifyToken',
     'pgAudit', 'memory_audit_log', 'MH_IDENTITY_SECRET', 'members.example',
     'token:issue', 'audit:recent',
+    'realEmbedder', 'localProjectionEncoder', 'createHttpEmbeddingEncoder',
+    'pgAnnRetriever', 'pgvector-ann', 'ANN_SEARCH_SQL', 'migrationSql',
+    'embeddingSchemaSql', 'MIGRATION_TARGET_DIM', 'MH_EMBEDDING_DIM',
+    'annProfile', 'recallWithAnn', 'retainWithEmbedding', 'profile-ann', 'hnsw',
+    'llmSemanticExtractor', 'parseFactList', 'buildExtractPrompt', 'EXTRACT_SYSTEM_PROMPT',
+    'llmSemanticSummarizer', 'cleanSummary', 'SUMMARIZE_SYSTEM_PROMPT',
+    'semanticProfile', 'retainWithSemanticFacts', 'precomputeWithModel',
+    'createSemanticPrecompute', 'profile-semantic', 'MH_SEMANTIC',
+    'llm-semantic', 'llm-summarizer',
+    'directorySource', 'contentFingerprint', 'profile-collect', 'collect.mjs',
+    'safePath', 'createWebServer', 'serve-web', 'web/index.html',
+    'createMcpServer', 'PROTOCOL_VERSION', 'memory_retain', 'mcp-server', 'tools/call',
+    'revocationList', 'withRevocations', 'reloadableDirectory', 'deviceAllowed',
+    'tokenDigest', 'MH_REVOCATIONS_FILE', 'token:revoke',
+    'createRateLimiter', 'createCostBudget', 'createMetrics', 'createOps',
+    'MH_RATE_MAX', 'MH_TOKEN_BUDGET', 'toPrometheus', 'bench:sla',
   ]
   const hit = forbidden.filter((w) => src.includes(w))
   assert.deepEqual(hit, [], `场景插件不应知道具体实现：${hit.join(', ')}`)

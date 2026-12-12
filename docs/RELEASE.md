@@ -110,7 +110,7 @@ git push origin v1.2.0
 git clone https://github.com/Benson-Cao/HomeServiceAI.git
 cd HomeServiceAI
 npm install
-npm run verify            # 116 项；pretest 自动 tsc 构建
+npm run verify            # 174 项；pretest 自动 tsc 构建
 
 # 加一个真实 provider（A 档，不动契约）
 #   src/providers/xxx.ts → src/profiles/ 或运行时 bindings 装配 → tests/ → npm run verify

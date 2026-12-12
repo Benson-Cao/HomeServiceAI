@@ -7,7 +7,7 @@
  */
 import {
   SCHEMA_SQL, SELECT_RECORDS_SQL, SELECT_EMBEDDINGS_SQL,
-  UPSERT_RECORD_SQL, UPSERT_EMBEDDING_SQL,
+  UPSERT_RECORD_SQL, UPSERT_EMBEDDING_SQL, ANN_SEARCH_SQL,
 } from '../build/src/providers/pgvector.js'
 import { INSERT_AUDIT_SQL, SELECT_AUDIT_SQL } from '../build/src/providers/pg-audit.js'
 
@@ -45,7 +45,32 @@ export function createMockPgClient(options = {}) {
   const client = {
     async query(sql, params = []) {
       queries.push({ sql, params })
-      if (sql === SCHEMA_SQL) return { rows: [], rowCount: 0 }
+      // 任意目标维度的 CREATE SCHEMA 都是同一份模板，幂等空返回。
+      if (sql === SCHEMA_SQL || /^CREATE EXTENSION IF NOT EXISTS vector;/.test(sql)) {
+        return { rows: [], rowCount: 0 }
+      }
+      if (sql === ANN_SEARCH_SQL) {
+        const [literal, dim, qv, cv, bankId, k] = params
+        const parse = (s) => String(s ?? '').replace(/^\[|\]$/g, '').split(',').map(Number).filter(Number.isFinite)
+        const q = parse(literal)
+        const rows = []
+        for (const e of embeddings.values()) {
+          // 与真实 SQL 的 WHERE 完全同构：旧维度 / 旧量化版本 / 旧契约 / 空向量一律排除。
+          if (e.embedding_text == null || e.embedding_text === '') continue
+          if (e.dim !== dim || e.quantization_version !== qv || e.contract_version !== cv) continue
+          const rec = records.get(e.event_id)
+          if (!rec || rec.bank_id !== bankId || rec.state !== 'visible') continue
+          const v = parse(e.embedding_text)
+          const n = Math.min(q.length, v.length)
+          let dot = 0, na = 0, nb = 0
+          for (let i = 0; i < n; i++) { dot += q[i] * v[i]; na += q[i] * q[i]; nb += v[i] * v[i] }
+          const similarity = na && nb ? dot / Math.sqrt(na * nb) : 0
+          rows.push({ event_id: e.event_id, score: similarity })
+        }
+        rows.sort((a, b) => b.score - a.score)
+        const limited = rows.slice(0, Number(k))
+        return { rows: limited, rowCount: limited.length }
+      }
       if (sql === SELECT_RECORDS_SQL) return { rows: [...records.values()], rowCount: records.size }
       if (sql === SELECT_EMBEDDINGS_SQL) return { rows: [...embeddings.values()], rowCount: embeddings.size }
       if (sql === SELECT_AUDIT_SQL) return { rows: [...auditRows.values()], rowCount: auditRows.size }

@@ -17,6 +17,12 @@
  *   - 不读任何 token：凭据完全交给你本机 git 的 credential helper
  *   - 排除 .git / node_modules / build / backups / .env / *.zip / *.log / 临时产物
  *   - build/ 不提交（由 pretest / prepack 自动生成），推送后 CI 会自己构建
+ *
+ * 阶段 2–8 推送基线（线上以你的 git ls-remote 为准）：
+ *   已发布 main = 5f18012 = tag v1.2.0 = Release 附件（若之后又推过，以实际为准）。
+ *   本刀只以线上 HEAD 为父叠一个提交（阶段 2 SQL ANN / 阶段 3 真语义 /
+ *   阶段 4–8 采集·前端·MCP·身份运维·运维闭环），不动 tag、不动 Release、
+ *   不动 protection、不动 CONTRACT_VERSION（仍 1.2.0）。
  */
 import {
   mkdtempSync, mkdirSync, rmSync, readdirSync, cpSync, writeFileSync, existsSync,
@@ -31,7 +37,7 @@ const SOURCE = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const DEFAULT_REMOTE = 'https://github.com/Benson-Cao/HomeServiceAI.git'
 const DEFAULT_BRANCH = 'main'
 const DEFAULT_MESSAGE =
-  'feat(memory-harness): L0 persistence + real LLM + daemon REST + identity & audit (A-tier)'
+  'feat(phase4-8): collector + web UI + MCP + identity ops + rate/budget/metrics, 174 tests (A-tier)'
 
 const args = Object.fromEntries(
   process.argv.slice(2)
@@ -190,8 +196,12 @@ async function main() {
 
     console.log('\n复核与收尾（真实推送时执行）：')
     console.log(`  git ls-remote ${remote} refs/heads/${branch}`)
-    console.log('  git tag -a v1.2.0 -m "Memory Harness v1.2.0" && git push origin v1.2.0')
-    console.log('  然后按 docs/RELEASE.md 做 branch protection / Release / About')
+    console.log('  ⚠️ v1.2.0 tag 与 Release 附件已发布且指向 5f18012 —— 不要重打、不要 force')
+    console.log('  本刀只是叠一个新提交；tag / Release / protection / About 保持不动')
+    console.log('  如需新版本：git tag -a v1.2.1 -m "Memory Harness v1.2.1" && git push origin v1.2.1')
+    console.log('  阶段2 真验见 docs/PHASE2.md：db:backup → migrate:embedding → smoke:embedding')
+    console.log('  阶段3 真验见 docs/PHASE3.md：npm run smoke:phase3 -- --mock（离线）/ 不带 --mock（真模型）')
+    console.log('  阶段4-8 见 docs/PHASE4-8.md：collect / serve:web / smoke:mcp / bench:sla')
     console.log(`  临时目录：${keep ? tmp + '（保留）' : '已清理'}`)
   } catch (err) {
     const msg = err?.stderr?.toString?.() || err?.message || String(err)

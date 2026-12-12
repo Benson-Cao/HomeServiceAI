@@ -33,15 +33,19 @@ src/providers/  默认 provider 候选：32 个 seam 全覆盖 + pgvector + open
 src/pipeline/   词汇与溯源类型、7 字段 Provenance
 src/scenes/     场景插件（唯一一份，只认 seam id，不含任何 provider 名）
 src/profiles/   两份装配清单：结构相同，仅 provider 实现不同（其余装配运行时生成）
-src/runtime/    assemble + l0-stack + llm-gateway + worker-loop + daemon + identity
+src/runtime/    assemble + l0-stack + gateways(llm/phase2/phase3) + ops + identity-ops
+                + worker-loop + daemon + identity
 config/         members.example.json（④ 成员目录模板）
 tests/          内核 15 / 换 provider 4 / 横切 12 / 治理 7 / 全栈 11 / 回归 7
-                / L0 11 / 真模型 15 / 常驻 15 / 身份审计 19 = 116 项
+                / L0 11 / 真模型 15 / 常驻 15 / 身份审计 19 / 阶段2 13
+                / 阶段3 19 / 阶段4-6 12 / 阶段7-8 14 = 174 项
 ci/             build wrapper / schema 校验 / 内核破功静态检查
-docker/         initdb DDL（与 SCHEMA_SQL 由测试断言同源）
-scripts/        PG 连接 / mock / 备份 / 三个 smoke / token:issue / audit:recent
-examples/       l0-cli（维护用）+ daemon.mjs（常驻入口）
-docs/           ADR.md、USER_GUIDE.md、DEPLOY.md、DAEMON.md、LLM.md、IDENTITY.md、验收集
+docker/         initdb DDL + migrations/002-embedding-dim.sql（维度迁移）
+web/            阶段5 薄前端三屏（单文件零依赖）
+scripts/        PG 连接 / mock / 备份 / smoke×7 / collect / MCP / token / 迁移 / 压测
+examples/       l0-cli（维护用）+ daemon.mjs（常驻入口）+ fixtures/notes（合成笔记）
+docs/           ADR.md、USER_GUIDE.md、DEPLOY.md、DAEMON.md、LLM.md、IDENTITY.md、
+                PHASE2.md、PHASE3.md、PHASE4-8.md、验收集
 ```
 
 ## 命令
@@ -49,10 +53,18 @@ docs/           ADR.md、USER_GUIDE.md、DEPLOY.md、DAEMON.md、LLM.md、IDENTI
 ```bash
 npm install          # 首次：装构建期依赖（typescript + @types/node，可选 pg）
 npm run verify       # schema → 内核纯度 → 单测（pretest 自动先 tsc 构建）
-npm test             # 116 项单测；pretest 自动构建，不依赖仓库里是否已有 build/
+npm test             # 174 项单测；pretest 自动构建，不依赖仓库里是否已有 build/
 npm run acceptance   # 12 项横切验收
 npm run governance   # 7 项冲突与过期治理专项
 npm run stack        # 11 项 V0.7 全栈专项
+npm run smoke:embedding -- --mock   # 阶段 2 离线全链路（真维度 + SQL ANN）
+npm run smoke:phase3 -- --mock      # 阶段 3 离线全链路（真抽取 + 真归纳）
+npm run collect -- --mock           # 阶段 4 目录采集（合成笔记）
+npm run serve:web                   # 阶段 5 前端 http://127.0.0.1:5173
+npm run smoke:mcp                   # 阶段 6 MCP 端点离线自检
+npm run token:revoke -- --token=... # 阶段 7 撤销成员 token
+npm run bench:sla -- --mock --n=200 # 阶段 8 accepted→visible P95
+npm run migrate:embedding -- --mock # 维度迁移离线预演
 npm run dump:tree    # 插件树 + PENDING 诊断
 ```
 
@@ -85,6 +97,27 @@ npm run smoke:llm -- --local  # 本地 OpenAI 兼容网关
 
 默认不挂云 API：只有显式装配才发网络。真调用不进 `verify` / CI。
 
+### 阶段 3 真语义
+
+`extractor` 从按句号分句换成真模型抽事实，`precompute` 从 240 字截断换成真归纳；**失败一律降级回分句 / 保留 baseline**，不抛穿内核。配了真模型时常驻入口默认启用，`MH_SEMANTIC=0` 可关。详见 `docs/PHASE3.md`。
+
+```bash
+npm run smoke:phase3 -- --mock   # 离线全链路
+npm run smoke:phase3             # 真模型真调（复用 ② 的 key）
+```
+
+### 阶段 4–8（采集 / 前端 / MCP / 身份运维 / 运维）
+
+```bash
+npm run collect -- --mock          # 目录采集 → 指纹去重 → retain → 背压
+npm run serve:web                  # 薄前端三屏，只调 REST
+npm run smoke:mcp                  # stdio JSON-RPC MCP，转发既有端点
+npm run token:revoke -- --token=…  # 只存哈希；SIGHUP 热加载
+curl -s -H 'Accept: text/plain' http://127.0.0.1:8080/metrics   # Prometheus
+```
+
+`GET /metrics` 给 P50/P95/P99、错误率、限流与 token 预算；超限流返回 429，超预算停止发网络并降级为离线确定性。**不传 `ops` 时配额极宽松，行为与 ④ 完全一致**。详见 `docs/PHASE4-8.md`。
+
 ### 备份
 
 ```bash
@@ -96,7 +129,7 @@ npm run db:restore -- backups/mh-xxx.sql.gz
 
 1. `ci/check-schemas.mjs`：JSON 契约版本必须等于 TS 单一源 `CONTRACT_VERSION`。
 2. `ci/kernel-purity.mjs --dir src/kernel`：内核 PR 出现场景名 / 模型名·provider 名·品牌名 / 部署通道判断 / 检索策略 / 场景授权分支，任一即 FAIL。
-3. `tests/provider-swap.test.mjs`：静态证明场景插件源码不含任何 provider 实现名 —— **换 provider 零改动**是可跑的断言；禁用词表随 ②③④ 扩展。
+3. `tests/provider-swap.test.mjs`：静态证明场景插件源码不含任何 provider 实现名 —— **换 provider 零改动**是可跑的断言；禁用词表随 ②③④ / 阶段 2–8 扩展。
 
 ## 仓库与推送
 
@@ -109,7 +142,9 @@ npm run push:deferred -- --dry-run --yes   # 离线全演练，连 fast-forward 
 npm run push:deferred -- --yes             # 真正推送
 ```
 
-脚本以线上为父叠**一个替换提交**，不 force、不覆盖导入记录，并会清掉线上残留的 `build/` 跟踪产物。之后按 `docs/RELEASE.md` 做 tag / Release / branch protection。凭据一律走本地环境变量，不进仓库、不进对话。
+脚本以线上为父叠**一个替换提交**，不 force、不覆盖导入记录。凭据走**本机 git credential manager**，脚本不读任何 token，也不进仓库、不进对话。
+
+⚠️ 阶段 2 推送时 `v1.2.0` tag 与 Release 附件已发布且指向 `5f18012` —— **不要重打、不要 force**，本刀只是叠一个新提交；tag / Release / protection / About 保持不动。如需新版本用 `v1.2.1`。
 
 MIT
 
