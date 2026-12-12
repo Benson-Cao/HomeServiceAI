@@ -10,7 +10,7 @@
  */
 import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
-import { extname, join, normalize, relative, resolve, sep } from 'node:path'
+import { extname, join, normalize, resolve, sep } from 'node:path'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -41,30 +41,24 @@ export function safePath(urlPath) {
   return full
 }
 
-/**
- * 只对 ROOT 内的绝对路径放行。所有进入 stat/readFile 的 file 都必须过这一关，
- * 让「路径是否越界」成为数据流上不可绕过的单一检查点（也是 CodeQL 的 sanitizer）。
- */
-function inRoot(file) {
-  return file !== null && (file === ROOT || file.startsWith(ROOT + sep)) ? file : null
-}
-
 export async function handleWeb(req, res) {
   const path = (req.url ?? '/').split('?')[0]
-  const requested = safePath(path)
-  if (requested === null) { res.writeHead(403, { 'content-type': MIME['.json'] }); res.end('{"error":"forbidden"}'); return }
-
-  // 目录 → index.html；SPA 回退也走同一常量相对路径，再统一过 inRoot。
-  let relForFile
-  try {
-    const st = await stat(requested)
-    relForFile = st.isDirectory() ? join(relative(ROOT, requested), 'index.html') : relative(ROOT, requested)
-  } catch {
-    relForFile = 'index.html' // SPA 回退：未知路径交给前端
+  let file = safePath(path)
+  // 内联 containment guard：进入 stat/readFile 的 file 必须落在 ROOT 内。
+  // 写成内联分支（而非 helper）才能让 CodeQL 的 path-traversal 数据流识别 sanitizer。
+  if (file === null || (file !== ROOT && !file.startsWith(ROOT + sep))) {
+    res.writeHead(403, { 'content-type': MIME['.json'] }); res.end('{"error":"forbidden"}'); return
   }
-  const file = inRoot(safePath('/' + relForFile.split(/[\\/]+/).join('/')))
-  if (file === null) { res.writeHead(403, { 'content-type': MIME['.json'] }); res.end('{"error":"forbidden"}'); return }
-
+  try {
+    const st = await stat(file)
+    if (st.isDirectory()) file = join(file, 'index.html')
+  } catch {
+    file = join(ROOT, 'index.html') // SPA 回退：未知路径交给前端
+  }
+  // join / 回退后再次内联校验，覆盖 file 的所有重新赋值。
+  if (file !== ROOT && !file.startsWith(ROOT + sep)) {
+    res.writeHead(403, { 'content-type': MIME['.json'] }); res.end('{"error":"forbidden"}'); return
+  }
   try {
     const body = await readFile(file)
     const type = MIME[extname(file).toLowerCase()] ?? 'application/octet-stream'
