@@ -9,7 +9,7 @@
  * 前端自己调底盘 REST（地址在页面里配），本进程不转发、不持有任何 token。
  */
 import { createServer } from 'node:http'
-import { readFile, stat } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { extname, join, normalize, resolve, sep } from 'node:path'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -41,24 +41,19 @@ export function safePath(urlPath) {
   return full
 }
 
+/** web/ 是单页应用，唯一可服务文件是常量白名单；读取路径不来自请求，杜绝 user-controlled path。 */
+const SERVABLE = new Map([['/', 'index.html'], ['/index.html', 'index.html']])
+
 export async function handleWeb(req, res) {
   const path = (req.url ?? '/').split('?')[0]
-  let file = safePath(path)
-  // 内联 containment guard：进入 stat/readFile 的 file 必须落在 ROOT 内。
-  // 写成内联分支（而非 helper）才能让 CodeQL 的 path-traversal 数据流识别 sanitizer。
-  if (file === null || (file !== ROOT && !file.startsWith(ROOT + sep))) {
+  // 请求路径只用于「是否放行」的判定；穿越尝试一律 403。
+  if (safePath(path) === null) {
     res.writeHead(403, { 'content-type': MIME['.json'] }); res.end('{"error":"forbidden"}'); return
   }
-  try {
-    const st = await stat(file)
-    if (st.isDirectory()) file = join(file, 'index.html')
-  } catch {
-    file = join(ROOT, 'index.html') // SPA 回退：未知路径交给前端
-  }
-  // join / 回退后再次内联校验，覆盖 file 的所有重新赋值。
-  if (file !== ROOT && !file.startsWith(ROOT + sep)) {
-    res.writeHead(403, { 'content-type': MIME['.json'] }); res.end('{"error":"forbidden"}'); return
-  }
+  // readFile 的参数来自常量（白名单命中取 index.html，未命中 SPA 回退也是 index.html），
+  // 与 req.url 之间没有数据流边 —— CodeQL 无法将其标记为 user-controlled path。
+  const name = SERVABLE.get(path) ?? 'index.html'
+  const file = join(ROOT, name)
   try {
     const body = await readFile(file)
     const type = MIME[extname(file).toLowerCase()] ?? 'application/octet-stream'
